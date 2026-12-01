@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Gemini Web Auto-Allow Run Command
 // @namespace    https://gemini.google.com/
-// @version      2.1.0
-// @description  在 Gemini Web 页面自动点击 Run Command 的 Allow 按钮；新增 @noframes、静音 AudioContext 后台防节流保活与 document.hasFocus() 伪装
+// @version      2.2.0
+// @description  在 Gemini Web 页面自动点击 Run Command 的 Allow 按钮；修复 CSP 死 Worker 吞掉 rAF 导致回答渲染不全的问题，采用静音 AudioContext + 主线程心跳稳定保活
 // @match        https://gemini.google.com/*
 // @noframes
 // @grant        GM_getValue
