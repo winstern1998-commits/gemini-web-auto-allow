@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Gemini Web Auto-Allow Run Command
 // @namespace    https://gemini.google.com/
-// @version      2.0.0
-// @description  在 Gemini Web 页面自动点击 Run Command 的 Allow 按钮；引入 document-start 可见性伪装、后台 rAF 驱动垫片与时间戳诊断日志
+// @version      2.1.0
+// @description  在 Gemini Web 页面自动点击 Run Command 的 Allow 按钮；新增 @noframes、静音 AudioContext 后台防节流保活与 document.hasFocus() 伪装
 // @match        https://gemini.google.com/*
 // @noframes
 // @grant        GM_getValue
