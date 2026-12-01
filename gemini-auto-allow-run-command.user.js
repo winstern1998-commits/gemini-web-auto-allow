@@ -1,34 +1,240 @@
 // ==UserScript==
 // @name         Gemini Web Auto-Allow Run Command
 // @namespace    https://gemini.google.com/
-// @version      1.1.0
-// @description  在 Gemini Web 页面自动点击 Run Command 确认卡片中的 Allow 按钮，支持后台标签页即时触发，带右上角悬浮开关与防重复点击保护
+// @version      2.0.0
+// @description  在 Gemini Web 页面自动点击 Run Command 的 Allow 按钮；引入 document-start 可见性伪装、后台 rAF 驱动垫片与时间戳诊断日志
 // @match        https://gemini.google.com/*
+// @noframes
 // @grant        GM_getValue
 // @grant        GM_setValue
-// @run-at       document-idle
+// @grant        unsafeWindow
+// @run-at       document-start
 // ==/UserScript==
 
 (function () {
   'use strict';
 
+  const pageWin = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
+  const pageDoc = pageWin.document;
+
   const CONFIG = {
     STORAGE_KEY: 'gemini_auto_allow_enabled_v1',
     DEFAULT_ENABLED: true,
+    // 仅放行 Run Command 确认框；如想放行所有类型确认框，可改为 false
     ONLY_RUN_COMMAND: true,
-    FOREGROUND_CLICK_DELAY_MS: 200,
-    SCAN_THROTTLE_MS: 120,
+    // 开启后台保活（静音 AudioContext 防节流 + Visibility/Focus 伪装 + 后台 rAF 驱动）
+    ENABLE_BACKGROUND_KEEPALIVE: true,
+    // 前台点击微延迟（毫秒）；真实后台状态下直接 0 延迟点击
+    FOREGROUND_CLICK_DELAY_MS: 180,
+    // MutationObserver 扫描节流间隔（毫秒）
+    SCAN_THROTTLE_MS: 100,
+    // 防重复点击冷却时间（毫秒）
     COOLDOWN_MS: 1200,
-    FALLBACK_POLL_MS: 1500,
+    // 兜底扫描间隔（毫秒）
+    FALLBACK_POLL_MS: 1000,
+    // 后台 rAF 驱动间隔（毫秒）
+    BACKGROUND_RAF_INTERVAL_MS: 50,
     ALLOW_LABELS: ['allow', '允许'],
     DENY_LABELS: ["don't allow", 'do not allow', '不允许', '拒绝'],
     RUN_COMMAND_KEYWORDS: ['run command'],
   };
 
+  function timeTag() {
+    const d = new Date();
+    const pad = (n, len = 2) => String(n).padStart(len, '0');
+    return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}.${pad(d.getMilliseconds(), 3)}`;
+  }
+
+  function logInfo(msg) {
+    console.info(`[Gemini Auto-Allow ${timeTag()}] ${msg}`);
+  }
+
+  // =========================================================================
+  // 1. 保存真实的 Page Visibility 读取器与原生 rAF
+  // =========================================================================
+  const docProto = pageWin.Document && pageWin.Document.prototype;
+  const nativeHiddenDesc = docProto ? Object.getOwnPropertyDescriptor(docProto, 'hidden') : null;
+  const nativeHasFocus = docProto && docProto.hasFocus ? docProto.hasFocus : null;
+  const nativeRAF = pageWin.requestAnimationFrame.bind(pageWin);
+  const nativeCancelRAF = pageWin.cancelAnimationFrame.bind(pageWin);
+
+  let realHiddenState = nativeHiddenDesc && nativeHiddenDesc.get
+    ? Boolean(nativeHiddenDesc.get.call(pageDoc))
+    : false;
+
+  function isRealHidden() {
+    try {
+      if (nativeHiddenDesc && nativeHiddenDesc.get) {
+        return Boolean(nativeHiddenDesc.get.call(pageDoc));
+      }
+    } catch {
+      // ignore
+    }
+    return realHiddenState;
+  }
+
+  // =========================================================================
+  // 2. 静音 AudioContext 后台防节流（首次点击/按键后激活，无任何 CSP 报错）
+  // =========================================================================
+  let audioCtx = null;
+  let audioKeepAliveState = 'pending-gesture';
+
+  function ensureSilentAudioKeepAlive() {
+    if (!CONFIG.ENABLE_BACKGROUND_KEEPALIVE) return;
+    const AudioCtx = pageWin.AudioContext || pageWin.webkitAudioContext;
+    if (!AudioCtx) {
+      audioKeepAliveState = 'unsupported';
+      return;
+    }
+
+    try {
+      if (!audioCtx) {
+        audioCtx = new AudioCtx();
+        const osc = audioCtx.createOscillator();
+        const gain = audioCtx.createGain();
+        gain.gain.value = 0.00001;
+        osc.frequency.value = 1;
+        osc.connect(gain);
+        gain.connect(audioCtx.destination);
+        osc.start();
+      }
+      if (audioCtx.state === 'suspended') {
+        audioCtx.resume().then(() => {
+          audioKeepAliveState = audioCtx.state;
+          logInfo(`静音 AudioContext 保活已激活 (${audioKeepAliveState})`);
+        }).catch(() => {
+          audioKeepAliveState = 'suspended';
+        });
+      } else {
+        audioKeepAliveState = audioCtx.state;
+      }
+    } catch {
+      audioKeepAliveState = 'blocked';
+    }
+  }
+
+  function installGestureUnlock() {
+    const unlock = () => {
+      ensureSilentAudioKeepAlive();
+      if (audioCtx && audioCtx.state === 'running') {
+        pageWin.removeEventListener('pointerdown', unlock, true);
+        pageWin.removeEventListener('keydown', unlock, true);
+      }
+    };
+    pageWin.addEventListener('pointerdown', unlock, true);
+    pageWin.addEventListener('keydown', unlock, true);
+  }
+
+  // =========================================================================
+  // 3. 主线程稳定心跳（移除被站点 CSP 禁止的 Blob Worker，彻底杜绝死心跳）
+  // =========================================================================
+  const tickListeners = new Set();
+
+  function initHeartbeat() {
+    pageWin.setInterval(() => {
+      for (const fn of tickListeners) {
+        try {
+          fn();
+        } catch {
+          // ignore
+        }
+      }
+    }, CONFIG.BACKGROUND_RAF_INTERVAL_MS);
+  }
+
+  // =========================================================================
+  // 4. 页面可见性与焦点伪装 + 永不丢失回调的后台 rAF 驱动垫片
+  // =========================================================================
+  let flushPendingBgRaf = () => {};
+
+  function installBackgroundKeepAlive() {
+    if (!CONFIG.ENABLE_BACKGROUND_KEEPALIVE) return;
+
+    const pendingBgRaf = new Map();
+    let nextSyntheticId = 100000000;
+
+    flushPendingBgRaf = () => {
+      if (pendingBgRaf.size === 0) return;
+      const batch = Array.from(pendingBgRaf.entries());
+      pendingBgRaf.clear();
+      const ts = pageWin.performance ? pageWin.performance.now() : Date.now();
+      for (const [, cb] of batch) {
+        try {
+          cb(ts);
+        } catch {
+          // 忽略页面自身回调异常
+        }
+      }
+    };
+
+    tickListeners.add(flushPendingBgRaf);
+
+    const blockVisibilityEvent = (ev) => {
+      realHiddenState = isRealHidden();
+      ev.stopImmediatePropagation();
+      if (!realHiddenState) {
+        // 切回前台瞬间立刻清空所有待执行帧，确保 UI 渲染完整不残留
+        flushPendingBgRaf();
+        if (enabled) {
+          queueMicrotask(() => scanAndApprove(true));
+        }
+      }
+    };
+
+    try {
+      pageDoc.addEventListener('visibilitychange', blockVisibilityEvent, true);
+      pageDoc.addEventListener('webkitvisibilitychange', blockVisibilityEvent, true);
+      pageWin.addEventListener('visibilitychange', blockVisibilityEvent, true);
+      pageWin.addEventListener('blur', (ev) => ev.stopImmediatePropagation(), true);
+    } catch {
+      // ignore
+    }
+
+    try {
+      if (docProto) {
+        Object.defineProperty(docProto, 'hidden', { configurable: true, get: () => false });
+        Object.defineProperty(docProto, 'visibilityState', { configurable: true, get: () => 'visible' });
+        Object.defineProperty(docProto, 'webkitHidden', { configurable: true, get: () => false });
+        Object.defineProperty(docProto, 'webkitVisibilityState', { configurable: true, get: () => 'visible' });
+        if (nativeHasFocus) {
+          docProto.hasFocus = () => true;
+        }
+      }
+    } catch (err) {
+      logInfo(`Visibility/Focus 伪装受限: ${err && err.message ? err.message : err}`);
+    }
+
+    try {
+      pageWin.requestAnimationFrame = function patchedRAF(cb) {
+        if (typeof cb !== 'function') return 0;
+        if (!isRealHidden()) {
+          return nativeRAF(cb);
+        }
+        const id = ++nextSyntheticId;
+        pendingBgRaf.set(id, cb);
+        return id;
+      };
+
+      pageWin.cancelAnimationFrame = function patchedCancelRAF(id) {
+        if (pendingBgRaf.has(id)) {
+          pendingBgRaf.delete(id);
+          return;
+        }
+        return nativeCancelRAF(id);
+      };
+    } catch (err) {
+      logInfo(`rAF 后台驱动垫片安装失败: ${err && err.message ? err.message : err}`);
+    }
+  }
+
+  // =========================================================================
+  // 5. 状态持久化与初始化
+  // =========================================================================
   let enabled = loadEnabledState();
   let autoAllowCount = 0;
   let lastClickTime = 0;
   let lastScanTime = 0;
+  let lastPollTime = 0;
   let scanQueued = false;
   const clickedButtons = new WeakSet();
   const pendingButtons = new WeakSet();
@@ -38,7 +244,7 @@
       if (typeof GM_getValue === 'function') {
         return Boolean(GM_getValue(CONFIG.STORAGE_KEY, CONFIG.DEFAULT_ENABLED));
       }
-      const saved = window.localStorage.getItem(CONFIG.STORAGE_KEY);
+      const saved = pageWin.localStorage.getItem(CONFIG.STORAGE_KEY);
       return saved === null ? CONFIG.DEFAULT_ENABLED : saved === 'true';
     } catch {
       return CONFIG.DEFAULT_ENABLED;
@@ -51,42 +257,62 @@
         GM_setValue(CONFIG.STORAGE_KEY, value);
         return;
       }
-      window.localStorage.setItem(CONFIG.STORAGE_KEY, String(value));
+      pageWin.localStorage.setItem(CONFIG.STORAGE_KEY, String(value));
     } catch {
       // ignore
     }
   }
 
+  initHeartbeat();
+  installBackgroundKeepAlive();
+  installGestureUnlock();
+
+  // =========================================================================
+  // 6. DOM 扫描与防重复点击
+  // =========================================================================
   function normalizeText(text) {
     return (text || '').replace(/\s+/g, ' ').trim().toLowerCase();
   }
 
-  function isVisible(el) {
+  function isElementUsable(el, allowBackgroundAnimationZero) {
     if (!el || !el.isConnected) return false;
-    const style = window.getComputedStyle(el);
-    if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') {
+    const style = pageWin.getComputedStyle(el);
+    if (style.display === 'none' || style.visibility === 'hidden') {
       return false;
     }
-    const rect = el.getBoundingClientRect();
-    return rect.width > 0 && rect.height > 0;
+    if (!allowBackgroundAnimationZero) {
+      if (style.opacity === '0') return false;
+      const rect = el.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return false;
+    }
+    return true;
   }
 
-  function isClickableButton(el) {
-    if (!el || !isVisible(el)) return false;
+  function isClickableButton(el, allowBg) {
+    if (!isElementUsable(el, allowBg)) return false;
     if (el.disabled) return false;
     if (el.getAttribute('aria-disabled') === 'true') return false;
     return true;
   }
 
-  function queryAllDeep(selector, root = document) {
+  function queryAllDeep(selector, root = pageDoc) {
     const results = [];
     const stack = [root];
+
     while (stack.length > 0) {
       const node = stack.pop();
       if (!node || typeof node.querySelectorAll !== 'function') continue;
-      for (const el of node.querySelectorAll(selector)) results.push(el);
-      for (const el of node.querySelectorAll('*')) {
-        if (el.shadowRoot) stack.push(el.shadowRoot);
+
+      const matched = node.querySelectorAll(selector);
+      for (const el of matched) {
+        results.push(el);
+      }
+
+      const allElements = node.querySelectorAll('*');
+      for (const el of allElements) {
+        if (el.shadowRoot) {
+          stack.push(el.shadowRoot);
+        }
       }
     }
     return results;
@@ -96,40 +322,59 @@
     if (!el) return null;
     if (el.parentElement) return el.parentElement;
     const root = el.getRootNode && el.getRootNode();
-    if (root && root instanceof ShadowRoot && root.host) return root.host;
+    if (root && root instanceof ShadowRoot && root.host) {
+      return root.host;
+    }
     return null;
   }
 
-  function isTargetRunCommandAllowButton(btn) {
-    if (!isClickableButton(btn)) return false;
+  function isTargetRunCommandAllowButton(btn, allowBg) {
+    if (!isClickableButton(btn, allowBg)) return false;
+
     const btnText = normalizeText(btn.innerText || btn.textContent || btn.getAttribute('aria-label'));
     if (!CONFIG.ALLOW_LABELS.includes(btnText)) return false;
 
     let current = getParentElementCrossingShadow(btn);
     let depth = 0;
-    while (current && depth < 12) {
-      if (current === document.body || current === document.documentElement) break;
+
+    while (current && depth < 14) {
+      if (current === pageDoc.body || current === pageDoc.documentElement) {
+        break;
+      }
+
       const buttonsInContainer = queryAllDeep('button, [role="button"]', current);
       const hasDenyButton = buttonsInContainer.some((other) => {
-        if (other === btn || !isVisible(other)) return false;
-        const otherText = normalizeText(other.innerText || other.textContent || other.getAttribute('aria-label'));
+        if (other === btn || !isElementUsable(other, allowBg)) return false;
+        const otherText = normalizeText(
+          other.innerText || other.textContent || other.getAttribute('aria-label')
+        );
         return CONFIG.DENY_LABELS.includes(otherText);
       });
+
       if (hasDenyButton) {
         const containerText = normalizeText(current.innerText || current.textContent);
-        if (!CONFIG.ONLY_RUN_COMMAND) return true;
-        if (CONFIG.RUN_COMMAND_KEYWORDS.some((kw) => containerText.includes(kw))) return true;
+        if (!CONFIG.ONLY_RUN_COMMAND) {
+          return true;
+        }
+        const hasRunCommand = CONFIG.RUN_COMMAND_KEYWORDS.some((kw) => containerText.includes(kw));
+        if (hasRunCommand) {
+          return true;
+        }
       }
+
       current = getParentElementCrossingShadow(current);
       depth += 1;
     }
+
     return false;
   }
 
   function executeClick(btn) {
     pendingButtons.delete(btn);
+
     if (!enabled) return;
-    if (!btn.isConnected || !isClickableButton(btn)) return;
+    const bgNow = isRealHidden();
+    if (!btn.isConnected || !isClickableButton(btn, bgNow)) return;
     if (clickedButtons.has(btn)) return;
     if (btn.dataset && btn.dataset.geminiAutoAllowed === '1') return;
 
@@ -137,40 +382,50 @@
     if (clickNow - lastClickTime < CONFIG.COOLDOWN_MS) return;
 
     clickedButtons.add(btn);
-    if (btn.dataset) btn.dataset.geminiAutoAllowed = '1';
+    if (btn.dataset) {
+      btn.dataset.geminiAutoAllowed = '1';
+    }
     lastClickTime = clickNow;
 
     btn.click();
     autoAllowCount += 1;
     updateToggleUI();
-    console.info(`[Gemini Auto-Allow] 已自动点击 Run Command 的 Allow 按钮（本次会话第 ${autoAllowCount} 次，页面状态: ${document.visibilityState}）`);
+    logInfo(`已自动点击 Allow（第 ${autoAllowCount} 次 | 真实后台: ${bgNow} | 音频保活: ${audioKeepAliveState}）`);
   }
 
   function triggerAllowClick(btn) {
     if (!enabled) return;
     if (clickedButtons.has(btn) || pendingButtons.has(btn)) return;
     if (btn.dataset && btn.dataset.geminiAutoAllowed === '1') return;
-    if (Date.now() - lastClickTime < CONFIG.COOLDOWN_MS) return;
+
+    const now = Date.now();
+    if (now - lastClickTime < CONFIG.COOLDOWN_MS) return;
 
     pendingButtons.add(btn);
-    if (document.hidden || CONFIG.FOREGROUND_CLICK_DELAY_MS <= 0) {
+    const bgNow = isRealHidden();
+
+    if (bgNow || CONFIG.FOREGROUND_CLICK_DELAY_MS <= 0) {
       queueMicrotask(() => executeClick(btn));
     } else {
-      window.setTimeout(() => executeClick(btn), CONFIG.FOREGROUND_CLICK_DELAY_MS);
+      pageWin.setTimeout(() => executeClick(btn), CONFIG.FOREGROUND_CLICK_DELAY_MS);
     }
   }
 
   function scanAndApprove(force = false) {
     scanQueued = false;
-    if (!enabled) return;
+    if (!enabled || !pageDoc.body) return;
+
     const now = Date.now();
     if (!force && now - lastScanTime < CONFIG.SCAN_THROTTLE_MS) return;
     lastScanTime = now;
 
-    for (const btn of queryAllDeep('button, [role="button"]')) {
+    const allowBg = isRealHidden();
+    const buttons = queryAllDeep('button, [role="button"]');
+    for (const btn of buttons) {
       if (clickedButtons.has(btn) || pendingButtons.has(btn)) continue;
       if (btn.dataset && btn.dataset.geminiAutoAllowed === '1') continue;
-      if (isTargetRunCommandAllowButton(btn)) {
+
+      if (isTargetRunCommandAllowButton(btn, allowBg)) {
         triggerAllowClick(btn);
         break;
       }
@@ -183,41 +438,80 @@
     queueMicrotask(() => scanAndApprove(false));
   }
 
+  // =========================================================================
+  // 7. 右上角悬浮开关 UI
+  // =========================================================================
   let toggleButtonEl = null;
   let statusDotEl = null;
   let statusTextEl = null;
 
   function createToggleUI() {
-    if (document.getElementById('gemini-auto-allow-toggle')) return;
-    const btn = document.createElement('button');
+    if (!pageDoc.body || pageDoc.getElementById('gemini-auto-allow-toggle')) return;
+
+    const btn = pageDoc.createElement('button');
     btn.id = 'gemini-auto-allow-toggle';
     btn.type = 'button';
     btn.title = '点击切换是否自动批准 Gemini 的 Run Command 确认弹窗';
     Object.assign(btn.style, {
-      position: 'fixed', top: '70px', right: '20px', zIndex: '2147483647',
-      display: 'inline-flex', alignItems: 'center', gap: '8px', padding: '7px 12px',
-      borderRadius: '999px', border: '1px solid rgba(255, 255, 255, 0.16)',
-      backgroundColor: 'rgba(28, 29, 34, 0.9)', color: '#f1f3f4', fontSize: '12px',
-      fontWeight: '500', fontFamily: 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
-      cursor: 'pointer', boxShadow: '0 4px 12px rgba(0, 0, 0, 0.28)', backdropFilter: 'blur(8px)',
-      userSelect: 'none', transition: 'transform 0.15s ease, opacity 0.15s ease, border-color 0.15s ease',
+      position: 'fixed',
+      top: '70px',
+      right: '20px',
+      zIndex: '2147483647',
+      display: 'inline-flex',
+      alignItems: 'center',
+      gap: '8px',
+      padding: '7px 12px',
+      borderRadius: '999px',
+      border: '1px solid rgba(255, 255, 255, 0.16)',
+      backgroundColor: 'rgba(28, 29, 34, 0.9)',
+      color: '#f1f3f4',
+      fontSize: '12px',
+      fontWeight: '500',
+      fontFamily: 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
+      cursor: 'pointer',
+      boxShadow: '0 4px 12px rgba(0, 0, 0, 0.28)',
+      backdropFilter: 'blur(8px)',
+      userSelect: 'none',
+      transition: 'transform 0.15s ease, opacity 0.15s ease, border-color 0.15s ease',
     });
-    const dot = document.createElement('span');
-    Object.assign(dot.style, { width: '8px', height: '8px', borderRadius: '50%', display: 'inline-block', flexShrink: '0' });
-    const text = document.createElement('span');
+
+    const dot = pageDoc.createElement('span');
+    Object.assign(dot.style, {
+      width: '8px',
+      height: '8px',
+      borderRadius: '50%',
+      display: 'inline-block',
+      flexShrink: '0',
+    });
+
+    const text = pageDoc.createElement('span');
+
     btn.appendChild(dot);
     btn.appendChild(text);
+
+    btn.addEventListener('mouseenter', () => {
+      btn.style.opacity = '1';
+      btn.style.transform = 'translateY(-1px)';
+    });
+    btn.addEventListener('mouseleave', () => {
+      btn.style.opacity = '0.92';
+      btn.style.transform = 'translateY(0)';
+    });
     btn.addEventListener('click', () => {
       enabled = !enabled;
       saveEnabledState(enabled);
+      ensureSilentAudioKeepAlive();
       updateToggleUI();
-      if (enabled) scanAndApprove(true);
+      if (enabled) {
+        scanAndApprove(true);
+      }
     });
+
     toggleButtonEl = btn;
     statusDotEl = dot;
     statusTextEl = text;
     updateToggleUI();
-    document.body.appendChild(btn);
+    pageDoc.body.appendChild(btn);
   }
 
   function updateToggleUI() {
@@ -235,25 +529,40 @@
     }
   }
 
-  function init() {
+  function mountObserver() {
+    if (!pageDoc.body) return;
     createToggleUI();
+
     const observer = new MutationObserver(() => {
-      if (!document.getElementById('gemini-auto-allow-toggle') && document.body) createToggleUI();
+      if (!pageDoc.getElementById('gemini-auto-allow-toggle') && pageDoc.body) {
+        createToggleUI();
+      }
       scheduleScan();
     });
-    observer.observe(document.body, {
-      childList: true, subtree: true, attributes: true,
+
+    observer.observe(pageDoc.body, {
+      childList: true,
+      subtree: true,
+      attributes: true,
       attributeFilter: ['disabled', 'aria-disabled', 'class', 'style'],
     });
-    document.addEventListener('visibilitychange', () => {
-      if (!document.hidden && enabled) scanAndApprove(true);
+
+    tickListeners.add(() => {
+      if (!enabled) return;
+      const now = Date.now();
+      if (now - lastPollTime >= CONFIG.FALLBACK_POLL_MS) {
+        lastPollTime = now;
+        scanAndApprove(false);
+      }
     });
-    window.setInterval(() => {
-      if (enabled) scanAndApprove(false);
-    }, CONFIG.FALLBACK_POLL_MS);
+
     scanAndApprove(true);
+    logInfo(`初始化完成（心跳: audio-assisted-timer | 音频保活: ${audioKeepAliveState}）`);
   }
 
-  if (document.body) init();
-  else window.addEventListener('DOMContentLoaded', init, { once: true });
+  if (pageDoc.body) {
+    mountObserver();
+  } else {
+    pageWin.addEventListener('DOMContentLoaded', mountObserver, { once: true });
+  }
 })();
