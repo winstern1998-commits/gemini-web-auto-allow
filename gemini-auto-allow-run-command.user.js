@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Gemini Web Auto-Allow Run Command
 // @namespace    https://gemini.google.com/
-// @version      2.2.0
-// @description  在 Gemini Web 页面自动点击 Run Command 的 Allow 按钮；修复 CSP 死 Worker 吞掉 rAF 导致回答渲染不全的问题，采用静音 AudioContext + 主线程心跳稳定保活
+// @version      2.2.1
+// @description  在 Gemini Web 页面自动点击 Run Command / 运行命令 的 Allow / 允许 按钮；支持中英文界面，内置静音 AudioContext 后台保活与防重复点击保护
 // @match        https://gemini.google.com/*
 // @noframes
 // @grant        GM_getValue
@@ -20,7 +20,7 @@
   const CONFIG = {
     STORAGE_KEY: 'gemini_auto_allow_enabled_v1',
     DEFAULT_ENABLED: true,
-    // 仅放行 Run Command 确认框；如想放行所有类型确认框，可改为 false
+    // 仅放行 Run Command / 运行命令 确认框；如想放行所有类型确认框，可改为 false
     ONLY_RUN_COMMAND: true,
     // 开启后台保活（静音 AudioContext 防节流 + Visibility/Focus 伪装 + 后台 rAF 驱动）
     ENABLE_BACKGROUND_KEEPALIVE: true,
@@ -34,9 +34,11 @@
     FALLBACK_POLL_MS: 1000,
     // 后台 rAF 驱动间隔（毫秒）
     BACKGROUND_RAF_INTERVAL_MS: 50,
+    // 允许/拒绝按钮精确文案（忽略大小写和首尾空格）
     ALLOW_LABELS: ['allow', '允许'],
     DENY_LABELS: ["don't allow", 'do not allow', '不允许', '拒绝'],
-    RUN_COMMAND_KEYWORDS: ['run command'],
+    // 支持中英文界面的命令执行标题关键词
+    RUN_COMMAND_KEYWORDS: ['run command', '运行命令', '执行命令', '运行代码', '执行代码'],
   };
 
   function timeTag() {
@@ -173,7 +175,6 @@
       realHiddenState = isRealHidden();
       ev.stopImmediatePropagation();
       if (!realHiddenState) {
-        // 切回前台瞬间立刻清空所有待执行帧，确保 UI 渲染完整不残留
         flushPendingBgRaf();
         if (enabled) {
           queueMicrotask(() => scanAndApprove(true));
@@ -390,7 +391,7 @@
     btn.click();
     autoAllowCount += 1;
     updateToggleUI();
-    logInfo(`已自动点击 Allow（第 ${autoAllowCount} 次 | 真实后台: ${bgNow} | 音频保活: ${audioKeepAliveState}）`);
+    logInfo(`已自动点击 Allow/允许（第 ${autoAllowCount} 次 | 真实后台: ${bgNow} | 音频保活: ${audioKeepAliveState}）`);
   }
 
   function triggerAllowClick(btn) {
@@ -451,7 +452,7 @@
     const btn = pageDoc.createElement('button');
     btn.id = 'gemini-auto-allow-toggle';
     btn.type = 'button';
-    btn.title = '点击切换是否自动批准 Gemini 的 Run Command 确认弹窗';
+    btn.title = '点击切换是否自动批准 Gemini 的 Run Command / 运行命令 确认弹窗';
     Object.assign(btn.style, {
       position: 'fixed',
       top: '70px',
