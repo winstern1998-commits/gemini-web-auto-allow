@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Gemini Web Auto-Allow Run Command
 // @namespace    https://gemini.google.com/
-// @version      2.2.1
-// @description  在 Gemini Web 页面自动点击 Run Command / 运行命令 的 Allow / 允许 按钮；支持中英文界面，内置静音 AudioContext 后台保活与防重复点击保护
+// @version      2.2.2
+// @description  在 Gemini Web 页面自动点击 Run Command / 运行命令 的 Allow / 允许 按钮；支持中英文界面、随机延迟与按钮内随机坐标点击、静音 AudioContext 后台保活与防重复点击保护
 // @match        https://gemini.google.com/*
 // @noframes
 // @grant        GM_getValue
@@ -24,8 +24,9 @@
     ONLY_RUN_COMMAND: true,
     // 开启后台保活（静音 AudioContext 防节流 + Visibility/Focus 伪装 + 后台 rAF 驱动）
     ENABLE_BACKGROUND_KEEPALIVE: true,
-    // 前台点击微延迟（毫秒）；真实后台状态下直接 0 延迟点击
-    FOREGROUND_CLICK_DELAY_MS: 180,
+    // 随机点击延迟区间（毫秒），让确认间隔更接近真人节奏
+    CLICK_DELAY_MIN_MS: 900,
+    CLICK_DELAY_MAX_MS: 2800,
     // MutationObserver 扫描节流间隔（毫秒）
     SCAN_THROTTLE_MS: 100,
     // 防重复点击冷却时间（毫秒）
@@ -49,6 +50,12 @@
 
   function logInfo(msg) {
     console.info(`[Gemini Auto-Allow ${timeTag()}] ${msg}`);
+  }
+
+  function randomInt(min, max) {
+    const low = Math.min(min, max);
+    const high = Math.max(min, max);
+    return Math.floor(low + Math.random() * (high - low + 1));
   }
 
   // =========================================================================
@@ -269,7 +276,7 @@
   installGestureUnlock();
 
   // =========================================================================
-  // 6. DOM 扫描与防重复点击
+  // 6. DOM 扫描、随机坐标点击与防重复点击
   // =========================================================================
   function normalizeText(text) {
     return (text || '').replace(/\s+/g, ' ').trim().toLowerCase();
@@ -370,7 +377,49 @@
     return false;
   }
 
-  function executeClick(btn) {
+  // 前台可见且按钮有正常尺寸时，在按钮内部随机取坐标派发点击；后台或无尺寸时兜底 btn.click()
+  function dispatchClick(btn, bgNow) {
+    try {
+      const rect = btn.getBoundingClientRect();
+      if (!bgNow && rect.width > 4 && rect.height > 4) {
+        const clientX = rect.left + rect.width * (0.2 + Math.random() * 0.6);
+        const clientY = rect.top + rect.height * (0.2 + Math.random() * 0.6);
+        const screenX = (pageWin.screenX || 0) + clientX;
+        const screenY = (pageWin.screenY || 0) + clientY;
+
+        const baseInit = {
+          bubbles: true,
+          cancelable: true,
+          composed: true,
+          view: pageWin,
+          clientX,
+          clientY,
+          screenX,
+          screenY,
+          button: 0,
+        };
+
+        if (typeof pageWin.PointerEvent === 'function') {
+          btn.dispatchEvent(new pageWin.PointerEvent('pointerdown', { ...baseInit, pointerId: 1, pointerType: 'mouse', isPrimary: true, buttons: 1 }));
+        }
+        btn.dispatchEvent(new pageWin.MouseEvent('mousedown', { ...baseInit, buttons: 1 }));
+        if (typeof pageWin.PointerEvent === 'function') {
+          btn.dispatchEvent(new pageWin.PointerEvent('pointerup', { ...baseInit, pointerId: 1, pointerType: 'mouse', isPrimary: true, buttons: 0 }));
+        }
+        btn.dispatchEvent(new pageWin.MouseEvent('mouseup', { ...baseInit, buttons: 0 }));
+        btn.dispatchEvent(new pageWin.MouseEvent('click', { ...baseInit, buttons: 0, detail: 1 }));
+
+        return `coords(${Math.round(clientX)}, ${Math.round(clientY)})`;
+      }
+    } catch {
+      // 坐标事件派发异常时安全回退
+    }
+
+    btn.click();
+    return 'native-click';
+  }
+
+  function executeClick(btn, delayMs) {
     pendingButtons.delete(btn);
 
     if (!enabled) return;
@@ -388,10 +437,12 @@
     }
     lastClickTime = clickNow;
 
-    btn.click();
+    const clickMode = dispatchClick(btn, bgNow);
     autoAllowCount += 1;
     updateToggleUI();
-    logInfo(`已自动点击 Allow/允许（第 ${autoAllowCount} 次 | 真实后台: ${bgNow} | 音频保活: ${audioKeepAliveState}）`);
+    logInfo(
+      `已自动点击 Allow/允许（第 ${autoAllowCount} 次 | 延迟: ${delayMs}ms | 方式: ${clickMode} | 真实后台: ${bgNow} | 音频保活: ${audioKeepAliveState}）`
+    );
   }
 
   function triggerAllowClick(btn) {
@@ -403,13 +454,8 @@
     if (now - lastClickTime < CONFIG.COOLDOWN_MS) return;
 
     pendingButtons.add(btn);
-    const bgNow = isRealHidden();
-
-    if (bgNow || CONFIG.FOREGROUND_CLICK_DELAY_MS <= 0) {
-      queueMicrotask(() => executeClick(btn));
-    } else {
-      pageWin.setTimeout(() => executeClick(btn), CONFIG.FOREGROUND_CLICK_DELAY_MS);
-    }
+    const delayMs = randomInt(CONFIG.CLICK_DELAY_MIN_MS, CONFIG.CLICK_DELAY_MAX_MS);
+    pageWin.setTimeout(() => executeClick(btn, delayMs), delayMs);
   }
 
   function scanAndApprove(force = false) {
@@ -558,7 +604,9 @@
     });
 
     scanAndApprove(true);
-    logInfo(`初始化完成（心跳: audio-assisted-timer | 音频保活: ${audioKeepAliveState}）`);
+    logInfo(
+      `初始化完成（延迟: ${CONFIG.CLICK_DELAY_MIN_MS}~${CONFIG.CLICK_DELAY_MAX_MS}ms | 音频保活: ${audioKeepAliveState}）`
+    );
   }
 
   if (pageDoc.body) {
