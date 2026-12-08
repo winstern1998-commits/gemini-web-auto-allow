@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Gemini Web Auto-Allow Run Command
 // @namespace    https://gemini.google.com/
-// @version      2.2.2
-// @description  在 Gemini Web 页面自动点击 Run Command / 运行命令 的 Allow / 允许 按钮；支持中英文界面、随机延迟与按钮内随机坐标点击、静音 AudioContext 后台保活与防重复点击保护
+// @version      2.3.0
+// @description  在 Gemini Web 页面自动点击 Run Command / 运行命令 的 Allow / 允许 按钮，并自动关闭 "Try a short break" 休息提醒弹窗（点击 Got it）；支持中英文界面、随机延迟与按钮内随机坐标点击、静音 AudioContext 后台保活与防重复点击保护
 // @match        https://gemini.google.com/*
 // @noframes
 // @grant        GM_getValue
@@ -22,6 +22,8 @@
     DEFAULT_ENABLED: true,
     // 仅放行 Run Command / 运行命令 确认框；如想放行所有类型确认框，可改为 false
     ONLY_RUN_COMMAND: true,
+    // 是否自动关闭 "Try a short break" 休息提醒弹窗（点击 Got it）
+    ENABLE_BREAK_MODAL_DISMISS: true,
     // 开启后台保活（静音 AudioContext 防节流 + Visibility/Focus 伪装 + 后台 rAF 驱动）
     ENABLE_BACKGROUND_KEEPALIVE: true,
     // 随机点击延迟区间（毫秒），让确认间隔更接近真人节奏
@@ -35,11 +37,15 @@
     FALLBACK_POLL_MS: 1000,
     // 后台 rAF 驱动间隔（毫秒）
     BACKGROUND_RAF_INTERVAL_MS: 50,
-    // 允许/拒绝按钮精确文案（忽略大小写和首尾空格）
+    // Run Command 允许/拒绝按钮精确文案（忽略大小写和首尾空格）
     ALLOW_LABELS: ['allow', '允许'],
     DENY_LABELS: ["don't allow", 'do not allow', '不允许', '拒绝'],
     // 支持中英文界面的命令执行标题关键词
     RUN_COMMAND_KEYWORDS: ['run command', '运行命令', '执行命令', '运行代码', '执行代码'],
+    // 休息提醒弹窗双重校验配置（弹窗容器选择器 + 特征文案 + 精确按钮文案）
+    BREAK_MODAL_SELECTORS: '[role="dialog"], [role="alertdialog"], [aria-modal="true"], dialog, mat-dialog-container, .cdk-overlay-pane',
+    BREAK_MODAL_KEYWORDS: ['try a short break', 'chatting with gemini for a while'],
+    BREAK_MODAL_BUTTON_LABELS: ['got it'],
   };
 
   function timeTag() {
@@ -240,6 +246,8 @@
   // =========================================================================
   let enabled = loadEnabledState();
   let autoAllowCount = 0;
+  let runCommandCount = 0;
+  let breakModalCount = 0;
   let lastClickTime = 0;
   let lastScanTime = 0;
   let lastPollTime = 0;
@@ -276,7 +284,7 @@
   installGestureUnlock();
 
   // =========================================================================
-  // 6. DOM 扫描、随机坐标点击与防重复点击
+  // 6. DOM 扫描、双重校验、随机坐标点击与防重复点击
   // =========================================================================
   function normalizeText(text) {
     return (text || '').replace(/\s+/g, ' ').trim().toLowerCase();
@@ -301,6 +309,14 @@
     if (el.disabled) return false;
     if (el.getAttribute('aria-disabled') === 'true') return false;
     return true;
+  }
+
+  function isAlreadyHandled(btn) {
+    return (
+      clickedButtons.has(btn) ||
+      pendingButtons.has(btn) ||
+      Boolean(btn.dataset && btn.dataset.geminiAutoAllowed === '1')
+    );
   }
 
   function queryAllDeep(selector, root = pageDoc) {
@@ -377,6 +393,35 @@
     return false;
   }
 
+  // 双重校验防误触：
+  // 1) 存在可见的对话框/模态框容器，且文本包含 "Try a short break" 或 "chatting with Gemini for a while"
+  // 2) 仅在该容器范围内查找可见且文本精确匹配 "Got it"（忽略首尾空格与大小写）的按钮
+  function findBreakModalDismissButton(allowBg) {
+    if (!CONFIG.ENABLE_BREAK_MODAL_DISMISS) return null;
+
+    const containers = queryAllDeep(CONFIG.BREAK_MODAL_SELECTORS);
+    for (const container of containers) {
+      if (!isElementUsable(container, allowBg)) continue;
+
+      const modalText = normalizeText(container.innerText || container.textContent);
+      const isBreakModal = CONFIG.BREAK_MODAL_KEYWORDS.some((kw) => modalText.includes(kw));
+      if (!isBreakModal) continue;
+
+      const modalButtons = queryAllDeep('button, [role="button"]', container);
+      for (const btn of modalButtons) {
+        if (isAlreadyHandled(btn)) continue;
+        if (!isClickableButton(btn, allowBg)) continue;
+
+        const btnText = normalizeText(btn.innerText || btn.textContent || btn.getAttribute('aria-label'));
+        if (CONFIG.BREAK_MODAL_BUTTON_LABELS.includes(btnText)) {
+          return btn;
+        }
+      }
+    }
+
+    return null;
+  }
+
   // 前台可见且按钮有正常尺寸时，在按钮内部随机取坐标派发点击；后台或无尺寸时兜底 btn.click()
   function dispatchClick(btn, bgNow) {
     try {
@@ -419,7 +464,7 @@
     return 'native-click';
   }
 
-  function executeClick(btn, delayMs) {
+  function executeClick(btn, delayMs, actionType) {
     pendingButtons.delete(btn);
 
     if (!enabled) return;
@@ -439,23 +484,31 @@
 
     const clickMode = dispatchClick(btn, bgNow);
     autoAllowCount += 1;
-    updateToggleUI();
-    logInfo(
-      `已自动点击 Allow/允许（第 ${autoAllowCount} 次 | 延迟: ${delayMs}ms | 方式: ${clickMode} | 真实后台: ${bgNow} | 音频保活: ${audioKeepAliveState}）`
-    );
+    if (actionType === 'break-modal') {
+      breakModalCount += 1;
+      updateToggleUI();
+      logInfo(
+        `Dismissed "Try a short break" modal（第 ${breakModalCount} 次 | 总计: ${autoAllowCount} | 延迟: ${delayMs}ms | 方式: ${clickMode} | 真实后台: ${bgNow} | 音频保活: ${audioKeepAliveState}）`
+      );
+    } else {
+      runCommandCount += 1;
+      updateToggleUI();
+      logInfo(
+        `已自动点击 Allow/允许（第 ${runCommandCount} 次 | 总计: ${autoAllowCount} | 延迟: ${delayMs}ms | 方式: ${clickMode} | 真实后台: ${bgNow} | 音频保活: ${audioKeepAliveState}）`
+      );
+    }
   }
 
-  function triggerAllowClick(btn) {
+  function triggerActionClick(btn, actionType) {
     if (!enabled) return;
-    if (clickedButtons.has(btn) || pendingButtons.has(btn)) return;
-    if (btn.dataset && btn.dataset.geminiAutoAllowed === '1') return;
+    if (isAlreadyHandled(btn)) return;
 
     const now = Date.now();
     if (now - lastClickTime < CONFIG.COOLDOWN_MS) return;
 
     pendingButtons.add(btn);
     const delayMs = randomInt(CONFIG.CLICK_DELAY_MIN_MS, CONFIG.CLICK_DELAY_MAX_MS);
-    pageWin.setTimeout(() => executeClick(btn, delayMs), delayMs);
+    pageWin.setTimeout(() => executeClick(btn, delayMs, actionType), delayMs);
   }
 
   function scanAndApprove(force = false) {
@@ -467,13 +520,21 @@
     lastScanTime = now;
 
     const allowBg = isRealHidden();
+
+    // 优先处理遮挡交互的 "Try a short break" 休息提醒弹窗
+    const breakDismissBtn = findBreakModalDismissButton(allowBg);
+    if (breakDismissBtn) {
+      triggerActionClick(breakDismissBtn, 'break-modal');
+      return;
+    }
+
+    // 检测并处理 Run Command / 运行命令 确认卡片
     const buttons = queryAllDeep('button, [role="button"]');
     for (const btn of buttons) {
-      if (clickedButtons.has(btn) || pendingButtons.has(btn)) continue;
-      if (btn.dataset && btn.dataset.geminiAutoAllowed === '1') continue;
+      if (isAlreadyHandled(btn)) continue;
 
       if (isTargetRunCommandAllowButton(btn, allowBg)) {
-        triggerAllowClick(btn);
+        triggerActionClick(btn, 'run-command');
         break;
       }
     }
@@ -498,7 +559,6 @@
     const btn = pageDoc.createElement('button');
     btn.id = 'gemini-auto-allow-toggle';
     btn.type = 'button';
-    btn.title = '点击切换是否自动批准 Gemini 的 Run Command / 运行命令 确认弹窗';
     Object.assign(btn.style, {
       position: 'fixed',
       top: '70px',
@@ -563,6 +623,7 @@
 
   function updateToggleUI() {
     if (!toggleButtonEl || !statusDotEl || !statusTextEl) return;
+    toggleButtonEl.title = `点击切换自动放行与休息提醒关闭（Run Command: ${runCommandCount} | Break Modal: ${breakModalCount}）`;
     if (enabled) {
       statusDotEl.style.backgroundColor = '#34a853';
       statusDotEl.style.boxShadow = '0 0 6px rgba(52, 168, 83, 0.8)';
@@ -605,7 +666,7 @@
 
     scanAndApprove(true);
     logInfo(
-      `初始化完成（延迟: ${CONFIG.CLICK_DELAY_MIN_MS}~${CONFIG.CLICK_DELAY_MAX_MS}ms | 音频保活: ${audioKeepAliveState}）`
+      `初始化完成（延迟: ${CONFIG.CLICK_DELAY_MIN_MS}~${CONFIG.CLICK_DELAY_MAX_MS}ms | 休息提醒自动关闭: ${CONFIG.ENABLE_BREAK_MODAL_DISMISS} | 音频保活: ${audioKeepAliveState}）`
     );
   }
 
