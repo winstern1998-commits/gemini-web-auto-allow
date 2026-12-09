@@ -1,8 +1,12 @@
 // ==UserScript==
 // @name         Gemini Web Auto-Allow Run Command
-// @namespace    https://gemini.google.com/
-// @version      2.3.0
+// @namespace    https://github.com/winstern1998-commits/gemini-web-auto-allow
+// @version      2.3.1
 // @description  在 Gemini Web 页面自动点击 Run Command / 运行命令 的 Allow / 允许 按钮，并自动关闭 "Try a short break" 休息提醒弹窗（点击 Got it）；支持中英文界面、随机延迟与按钮内随机坐标点击、静音 AudioContext 后台保活与防重复点击保护
+// @author       winstern1998-commits
+// @homepageURL  https://github.com/winstern1998-commits/gemini-web-auto-allow
+// @updateURL    https://raw.githubusercontent.com/winstern1998-commits/gemini-web-auto-allow/main/gemini-auto-allow-run-command.user.js
+// @downloadURL  https://raw.githubusercontent.com/winstern1998-commits/gemini-web-auto-allow/main/gemini-auto-allow-run-command.user.js
 // @match        https://gemini.google.com/*
 // @noframes
 // @grant        GM_getValue
