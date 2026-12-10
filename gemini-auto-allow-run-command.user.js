@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Gemini Web Auto-Allow Run Command
 // @namespace    https://github.com/winstern1998-commits/gemini-web-auto-allow
-// @version      2.3.1
+// @version      2.3.2
 // @description  在 Gemini Web 页面自动点击 Run Command / 运行命令 的 Allow / 允许 按钮，并自动关闭 "Try a short break" 休息提醒弹窗（点击 Got it）；支持中英文界面、随机延迟与按钮内随机坐标点击、静音 AudioContext 后台保活与防重复点击保护
 // @author       winstern1998-commits
 // @homepageURL  https://github.com/winstern1998-commits/gemini-web-auto-allow
@@ -257,7 +257,7 @@
   let lastPollTime = 0;
   let scanQueued = false;
   const clickedButtons = new WeakSet();
-  const pendingButtons = new WeakSet();
+  const pendingButtons = new WeakMap();
 
   function loadEnabledState() {
     try {
@@ -316,11 +316,21 @@
   }
 
   function isAlreadyHandled(btn) {
-    return (
+    if (
       clickedButtons.has(btn) ||
-      pendingButtons.has(btn) ||
       Boolean(btn.dataset && btn.dataset.geminiAutoAllowed === '1')
-    );
+    ) {
+      return true;
+    }
+    const pendingSince = pendingButtons.get(btn);
+    if (pendingSince !== undefined) {
+      // 如果 setTimeout 因后台强节流迟迟未触发，超时后释放卡死锁以便立即补点
+      if (Date.now() - pendingSince <= CONFIG.CLICK_DELAY_MAX_MS + 1500) {
+        return true;
+      }
+      pendingButtons.delete(btn);
+    }
+    return false;
   }
 
   function queryAllDeep(selector, root = pageDoc) {
@@ -510,7 +520,13 @@
     const now = Date.now();
     if (now - lastClickTime < CONFIG.COOLDOWN_MS) return;
 
-    pendingButtons.add(btn);
+    pendingButtons.set(btn, now);
+    // 后台且静音音频保活未激活时，绕过易被浏览器 60s 强节流的 setTimeout，改用微任务立即点击
+    if (isRealHidden() && audioKeepAliveState !== 'running') {
+      queueMicrotask(() => executeClick(btn, 0, actionType));
+      return;
+    }
+
     const delayMs = randomInt(CONFIG.CLICK_DELAY_MIN_MS, CONFIG.CLICK_DELAY_MAX_MS);
     pageWin.setTimeout(() => executeClick(btn, delayMs, actionType), delayMs);
   }
