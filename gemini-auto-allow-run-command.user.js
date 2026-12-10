@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Gemini Web Auto-Allow Run Command
 // @namespace    https://github.com/winstern1998-commits/gemini-web-auto-allow
-// @version      2.4.1
+// @version      2.4.2
 // @description  在 Gemini Web 页面自动点击 Run Command / 运行命令 的 Allow / 允许 按钮，并自动关闭 "Try a short break" 休息提醒弹窗（点击 Got it）；支持中英文界面、随机延迟与按钮内随机坐标点击、静音 AudioContext 后台保活与防重复点击保护
 // @author       winstern1998-commits
 // @homepageURL  https://github.com/winstern1998-commits/gemini-web-auto-allow
@@ -536,22 +536,42 @@
     return null;
   }
 
+  function isInsideSidebar(el) {
+    if (!el || typeof el.closest !== 'function') return false;
+    return Boolean(
+      el.closest('bard-sidenav, side-navigation-v2, mat-sidenav, nav, aside, [role="navigation"]')
+    );
+  }
+
   function findChatScrollContainer() {
-    const direct = pageDoc.querySelector('infinite-scroller, [data-test-id="chat-history-container"]');
-    if (direct && direct.scrollHeight - direct.clientHeight > 40) {
-      return direct;
-    }
+    // 1. 优先从当前会话消息节点（model-response / user-query）向上查找所属滚动容器，严格排除左侧导航栏
     const anchor = pageDoc.querySelector('model-response, user-query');
     let cur = anchor ? anchor.parentElement : null;
     let depth = 0;
-    while (cur && cur !== pageDoc.body && depth < 12) {
+    while (cur && cur !== pageDoc.body && depth < 14) {
+      if (isInsideSidebar(cur)) break;
       const style = pageWin.getComputedStyle(cur);
       const oy = style.overflowY;
-      if ((oy === 'auto' || oy === 'scroll') && cur.scrollHeight - cur.clientHeight > 40) {
+      if (
+        (cur.tagName === 'INFINITE-SCROLLER' || oy === 'auto' || oy === 'scroll') &&
+        cur.scrollHeight - cur.clientHeight > 40
+      ) {
         return cur;
       }
       cur = cur.parentElement;
       depth += 1;
+    }
+
+    // 2. 兜底：仅在主聊天容器（chat-window / main）内部查找，绝不触碰左侧边栏的 infinite-scroller
+    const chatRoot = pageDoc.querySelector('chat-window, main');
+    if (chatRoot && !isInsideSidebar(chatRoot)) {
+      const candidates = chatRoot.querySelectorAll('infinite-scroller, [data-test-id="chat-history-container"]');
+      for (const el of candidates) {
+        if (isInsideSidebar(el)) continue;
+        if (el.scrollHeight - el.clientHeight > 40) {
+          return el;
+        }
+      }
     }
     return null;
   }
