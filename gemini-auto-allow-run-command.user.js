@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Gemini Web Auto-Allow Run Command
 // @namespace    https://github.com/winstern1998-commits/gemini-web-auto-allow
-// @version      2.3.2
+// @version      2.4.0
 // @description  在 Gemini Web 页面自动点击 Run Command / 运行命令 的 Allow / 允许 按钮，并自动关闭 "Try a short break" 休息提醒弹窗（点击 Got it）；支持中英文界面、随机延迟与按钮内随机坐标点击、静音 AudioContext 后台保活与防重复点击保护
 // @author       winstern1998-commits
 // @homepageURL  https://github.com/winstern1998-commits/gemini-web-auto-allow
@@ -24,6 +24,11 @@
   const CONFIG = {
     STORAGE_KEY: 'gemini_auto_allow_enabled_v1',
     DEFAULT_ENABLED: true,
+    STORAGE_KEY_AUTO_SCROLL: 'gemini_auto_scroll_enabled_v1',
+    DEFAULT_AUTO_SCROLL_ENABLED: true,
+    // 自动点击回到底部按钮（Scroll to bottom）的冷却间隔（毫秒）
+    SCROLL_BOTTOM_COOLDOWN_MS: 1200,
+    SCROLL_BOTTOM_SELECTORS: 'button.back-to-bottom-fab, button[aria-label="Scroll to bottom"], button[aria-label="滚动到底部"]',
     // 仅放行 Run Command / 运行命令 确认框；如想放行所有类型确认框，可改为 false
     ONLY_RUN_COMMAND: true,
     // 是否自动关闭 "Try a short break" 休息提醒弹窗（点击 Got it）
@@ -193,7 +198,7 @@
       ev.stopImmediatePropagation();
       if (!realHiddenState) {
         flushPendingBgRaf();
-        if (enabled) {
+        if (enabled || autoScrollEnabled) {
           queueMicrotask(() => scanAndApprove(true));
         }
       }
@@ -248,36 +253,39 @@
   // =========================================================================
   // 5. 状态持久化与初始化
   // =========================================================================
-  let enabled = loadEnabledState();
+  let enabled = loadBoolState(CONFIG.STORAGE_KEY, CONFIG.DEFAULT_ENABLED);
+  let autoScrollEnabled = loadBoolState(CONFIG.STORAGE_KEY_AUTO_SCROLL, CONFIG.DEFAULT_AUTO_SCROLL_ENABLED);
   let autoAllowCount = 0;
   let runCommandCount = 0;
   let breakModalCount = 0;
+  let scrollBottomCount = 0;
   let lastClickTime = 0;
+  let lastScrollClickTime = 0;
   let lastScanTime = 0;
   let lastPollTime = 0;
   let scanQueued = false;
   const clickedButtons = new WeakSet();
   const pendingButtons = new WeakMap();
 
-  function loadEnabledState() {
+  function loadBoolState(key, defaultVal) {
     try {
       if (typeof GM_getValue === 'function') {
-        return Boolean(GM_getValue(CONFIG.STORAGE_KEY, CONFIG.DEFAULT_ENABLED));
+        return Boolean(GM_getValue(key, defaultVal));
       }
-      const saved = pageWin.localStorage.getItem(CONFIG.STORAGE_KEY);
-      return saved === null ? CONFIG.DEFAULT_ENABLED : saved === 'true';
+      const saved = pageWin.localStorage.getItem(key);
+      return saved === null ? defaultVal : saved === 'true';
     } catch {
-      return CONFIG.DEFAULT_ENABLED;
+      return defaultVal;
     }
   }
 
-  function saveEnabledState(value) {
+  function saveBoolState(key, value) {
     try {
       if (typeof GM_setValue === 'function') {
-        GM_setValue(CONFIG.STORAGE_KEY, value);
+        GM_setValue(key, value);
         return;
       }
-      pageWin.localStorage.setItem(CONFIG.STORAGE_KEY, String(value));
+      pageWin.localStorage.setItem(key, String(value));
     } catch {
       // ignore
     }
@@ -513,6 +521,36 @@
     }
   }
 
+  function findScrollToBottomButton(allowBg) {
+    if (!autoScrollEnabled) return null;
+    const candidates = queryAllDeep(CONFIG.SCROLL_BOTTOM_SELECTORS);
+    for (const btn of candidates) {
+      if (!btn || !btn.isConnected) continue;
+      // Gemini 通过 .visible 类控制 back-to-bottom-fab 显隐；非 visible 说明已在底部
+      if (btn.classList && btn.classList.contains('back-to-bottom-fab') && !btn.classList.contains('visible')) {
+        continue;
+      }
+      if (!isClickableButton(btn, allowBg)) continue;
+      return btn;
+    }
+    return null;
+  }
+
+  function triggerScrollToBottom(btn, allowBg) {
+    if (!autoScrollEnabled || !btn || !btn.isConnected) return;
+    const now = Date.now();
+    if (now - lastScrollClickTime < CONFIG.SCROLL_BOTTOM_COOLDOWN_MS) return;
+    lastScrollClickTime = now;
+    try {
+      btn.click();
+      scrollBottomCount += 1;
+      updateToggleUI();
+      logInfo(`已自动点击回到底部按钮（第 ${scrollBottomCount} 次 | 真实后台: ${allowBg}）`);
+    } catch {
+      // ignore
+    }
+  }
+
   function triggerActionClick(btn, actionType) {
     if (!enabled) return;
     if (isAlreadyHandled(btn)) return;
@@ -533,13 +571,23 @@
 
   function scanAndApprove(force = false) {
     scanQueued = false;
-    if (!enabled || !pageDoc.body) return;
+    if ((!enabled && !autoScrollEnabled) || !pageDoc.body) return;
 
     const now = Date.now();
     if (!force && now - lastScanTime < CONFIG.SCAN_THROTTLE_MS) return;
     lastScanTime = now;
 
     const allowBg = isRealHidden();
+
+    // 自动回到底部（独立开关，默认开启；不占用 Allow 冷却）
+    if (autoScrollEnabled) {
+      const scrollBtn = findScrollToBottomButton(allowBg);
+      if (scrollBtn) {
+        triggerScrollToBottom(scrollBtn, allowBg);
+      }
+    }
+
+    if (!enabled) return;
 
     // 优先处理遮挡交互的 "Try a short break" 休息提醒弹窗
     const breakDismissBtn = findBreakModalDismissButton(allowBg);
@@ -561,7 +609,7 @@
   }
 
   function scheduleScan() {
-    if (!enabled || scanQueued) return;
+    if ((!enabled && !autoScrollEnabled) || scanQueued) return;
     scanQueued = true;
     queueMicrotask(() => scanAndApprove(false));
   }
@@ -572,22 +620,19 @@
   let toggleButtonEl = null;
   let statusDotEl = null;
   let statusTextEl = null;
+  let scrollToggleButtonEl = null;
+  let scrollDotEl = null;
+  let scrollTextEl = null;
 
-  function createToggleUI() {
-    if (!pageDoc.body || pageDoc.getElementById('gemini-auto-allow-toggle')) return;
-
+  function buildPillButton(id) {
     const btn = pageDoc.createElement('button');
-    btn.id = 'gemini-auto-allow-toggle';
+    btn.id = id;
     btn.type = 'button';
     Object.assign(btn.style, {
-      position: 'fixed',
-      top: '70px',
-      right: '20px',
-      zIndex: '2147483647',
       display: 'inline-flex',
       alignItems: 'center',
       gap: '8px',
-      padding: '7px 12px',
+      padding: '6px 12px',
       borderRadius: '999px',
       border: '1px solid rgba(255, 255, 255, 0.16)',
       backgroundColor: 'rgba(28, 29, 34, 0.9)',
@@ -612,7 +657,6 @@
     });
 
     const text = pageDoc.createElement('span');
-
     btn.appendChild(dot);
     btn.appendChild(text);
 
@@ -624,9 +668,29 @@
       btn.style.opacity = '0.92';
       btn.style.transform = 'translateY(0)';
     });
-    btn.addEventListener('click', () => {
+    return { btn, dot, text };
+  }
+
+  function createToggleUI() {
+    if (!pageDoc.body || pageDoc.getElementById('gemini-auto-allow-panel')) return;
+
+    const panel = pageDoc.createElement('div');
+    panel.id = 'gemini-auto-allow-panel';
+    Object.assign(panel.style, {
+      position: 'fixed',
+      top: '70px',
+      right: '20px',
+      zIndex: '2147483647',
+      display: 'flex',
+      flexDirection: 'column',
+      alignItems: 'flex-end',
+      gap: '6px',
+    });
+
+    const allowPill = buildPillButton('gemini-auto-allow-toggle');
+    allowPill.btn.addEventListener('click', () => {
       enabled = !enabled;
-      saveEnabledState(enabled);
+      saveBoolState(CONFIG.STORAGE_KEY, enabled);
       ensureSilentAudioKeepAlive();
       updateToggleUI();
       if (enabled) {
@@ -634,26 +698,61 @@
       }
     });
 
-    toggleButtonEl = btn;
-    statusDotEl = dot;
-    statusTextEl = text;
+    const scrollPill = buildPillButton('gemini-auto-scroll-toggle');
+    scrollPill.btn.addEventListener('click', () => {
+      autoScrollEnabled = !autoScrollEnabled;
+      saveBoolState(CONFIG.STORAGE_KEY_AUTO_SCROLL, autoScrollEnabled);
+      ensureSilentAudioKeepAlive();
+      updateToggleUI();
+      if (autoScrollEnabled) {
+        lastScrollClickTime = 0;
+        scanAndApprove(true);
+      }
+    });
+
+    panel.appendChild(allowPill.btn);
+    panel.appendChild(scrollPill.btn);
+
+    toggleButtonEl = allowPill.btn;
+    statusDotEl = allowPill.dot;
+    statusTextEl = allowPill.text;
+    scrollToggleButtonEl = scrollPill.btn;
+    scrollDotEl = scrollPill.dot;
+    scrollTextEl = scrollPill.text;
+
     updateToggleUI();
-    pageDoc.body.appendChild(btn);
+    pageDoc.body.appendChild(panel);
   }
 
   function updateToggleUI() {
-    if (!toggleButtonEl || !statusDotEl || !statusTextEl) return;
-    toggleButtonEl.title = `点击切换自动放行与休息提醒关闭（Run Command: ${runCommandCount} | Break Modal: ${breakModalCount}）`;
-    if (enabled) {
-      statusDotEl.style.backgroundColor = '#34a853';
-      statusDotEl.style.boxShadow = '0 0 6px rgba(52, 168, 83, 0.8)';
-      toggleButtonEl.style.borderColor = 'rgba(52, 168, 83, 0.55)';
-      statusTextEl.textContent = `Auto-Allow: ON (${autoAllowCount})`;
-    } else {
-      statusDotEl.style.backgroundColor = '#9aa0a6';
-      statusDotEl.style.boxShadow = 'none';
-      toggleButtonEl.style.borderColor = 'rgba(255, 255, 255, 0.16)';
-      statusTextEl.textContent = `Auto-Allow: OFF (${autoAllowCount})`;
+    if (toggleButtonEl && statusDotEl && statusTextEl) {
+      toggleButtonEl.title = `点击切换自动放行与休息提醒关闭（Run Command: ${runCommandCount} | Break Modal: ${breakModalCount}）`;
+      if (enabled) {
+        statusDotEl.style.backgroundColor = '#34a853';
+        statusDotEl.style.boxShadow = '0 0 6px rgba(52, 168, 83, 0.8)';
+        toggleButtonEl.style.borderColor = 'rgba(52, 168, 83, 0.55)';
+        statusTextEl.textContent = `Auto-Allow: ON (${autoAllowCount})`;
+      } else {
+        statusDotEl.style.backgroundColor = '#9aa0a6';
+        statusDotEl.style.boxShadow = 'none';
+        toggleButtonEl.style.borderColor = 'rgba(255, 255, 255, 0.16)';
+        statusTextEl.textContent = `Auto-Allow: OFF (${autoAllowCount})`;
+      }
+    }
+
+    if (scrollToggleButtonEl && scrollDotEl && scrollTextEl) {
+      scrollToggleButtonEl.title = `自动点击 Scroll to bottom 回到底部（已触发: ${scrollBottomCount} 次；想往上翻看历史消息时点击关闭）`;
+      if (autoScrollEnabled) {
+        scrollDotEl.style.backgroundColor = '#60a5fa';
+        scrollDotEl.style.boxShadow = '0 0 6px rgba(96, 165, 250, 0.8)';
+        scrollToggleButtonEl.style.borderColor = 'rgba(96, 165, 250, 0.55)';
+        scrollTextEl.textContent = `Auto-Scroll: ON`;
+      } else {
+        scrollDotEl.style.backgroundColor = '#9aa0a6';
+        scrollDotEl.style.boxShadow = 'none';
+        scrollToggleButtonEl.style.borderColor = 'rgba(255, 255, 255, 0.16)';
+        scrollTextEl.textContent = `Auto-Scroll: OFF`;
+      }
     }
   }
 
@@ -662,7 +761,7 @@
     createToggleUI();
 
     const observer = new MutationObserver(() => {
-      if (!pageDoc.getElementById('gemini-auto-allow-toggle') && pageDoc.body) {
+      if (!pageDoc.getElementById('gemini-auto-allow-panel') && pageDoc.body) {
         createToggleUI();
       }
       scheduleScan();
@@ -676,7 +775,7 @@
     });
 
     tickListeners.add(() => {
-      if (!enabled) return;
+      if (!enabled && !autoScrollEnabled) return;
       const now = Date.now();
       if (now - lastPollTime >= CONFIG.FALLBACK_POLL_MS) {
         lastPollTime = now;
