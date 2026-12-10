@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Gemini Web Auto-Allow Run Command
 // @namespace    https://github.com/winstern1998-commits/gemini-web-auto-allow
-// @version      2.4.0
+// @version      2.4.1
 // @description  在 Gemini Web 页面自动点击 Run Command / 运行命令 的 Allow / 允许 按钮，并自动关闭 "Try a short break" 休息提醒弹窗（点击 Got it）；支持中英文界面、随机延迟与按钮内随机坐标点击、静音 AudioContext 后台保活与防重复点击保护
 // @author       winstern1998-commits
 // @homepageURL  https://github.com/winstern1998-commits/gemini-web-auto-allow
@@ -536,18 +536,57 @@
     return null;
   }
 
+  function findChatScrollContainer() {
+    const direct = pageDoc.querySelector('infinite-scroller, [data-test-id="chat-history-container"]');
+    if (direct && direct.scrollHeight - direct.clientHeight > 40) {
+      return direct;
+    }
+    const anchor = pageDoc.querySelector('model-response, user-query');
+    let cur = anchor ? anchor.parentElement : null;
+    let depth = 0;
+    while (cur && cur !== pageDoc.body && depth < 12) {
+      const style = pageWin.getComputedStyle(cur);
+      const oy = style.overflowY;
+      if ((oy === 'auto' || oy === 'scroll') && cur.scrollHeight - cur.clientHeight > 40) {
+        return cur;
+      }
+      cur = cur.parentElement;
+      depth += 1;
+    }
+    return null;
+  }
+
   function triggerScrollToBottom(btn, allowBg) {
-    if (!autoScrollEnabled || !btn || !btn.isConnected) return;
+    if (!autoScrollEnabled) return;
     const now = Date.now();
     if (now - lastScrollClickTime < CONFIG.SCROLL_BOTTOM_COOLDOWN_MS) return;
-    lastScrollClickTime = now;
-    try {
-      btn.click();
-      scrollBottomCount += 1;
-      updateToggleUI();
-      logInfo(`已自动点击回到底部按钮（第 ${scrollBottomCount} 次 | 真实后台: ${allowBg}）`);
-    } catch {
-      // ignore
+
+    if (btn && btn.isConnected) {
+      lastScrollClickTime = now;
+      try {
+        btn.click();
+        scrollBottomCount += 1;
+        updateToggleUI();
+        logInfo(`已自动点击回到底部按钮（第 ${scrollBottomCount} 次 | 真实后台: ${allowBg}）`);
+      } catch {
+        // ignore
+      }
+      return;
+    }
+
+    // 兜底：后台标签页有时不渲染 .back-to-bottom-fab.visible，直接将聊天滚动容器拉到底部
+    const scroller = findChatScrollContainer();
+    if (scroller && scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight > 80) {
+      lastScrollClickTime = now;
+      try {
+        scroller.scrollTop = scroller.scrollHeight;
+        scroller.dispatchEvent(new Event('scroll', { bubbles: true }));
+        scrollBottomCount += 1;
+        updateToggleUI();
+        logInfo(`已直接将聊天容器滚到底部（第 ${scrollBottomCount} 次 | 真实后台: ${allowBg}）`);
+      } catch {
+        // ignore
+      }
     }
   }
 
@@ -582,9 +621,7 @@
     // 自动回到底部（独立开关，默认开启；不占用 Allow 冷却）
     if (autoScrollEnabled) {
       const scrollBtn = findScrollToBottomButton(allowBg);
-      if (scrollBtn) {
-        triggerScrollToBottom(scrollBtn, allowBg);
-      }
+      triggerScrollToBottom(scrollBtn, allowBg);
     }
 
     if (!enabled) return;
@@ -746,12 +783,12 @@
         scrollDotEl.style.backgroundColor = '#60a5fa';
         scrollDotEl.style.boxShadow = '0 0 6px rgba(96, 165, 250, 0.8)';
         scrollToggleButtonEl.style.borderColor = 'rgba(96, 165, 250, 0.55)';
-        scrollTextEl.textContent = `Auto-Scroll: ON`;
+        scrollTextEl.textContent = `Auto-Scroll: ON (${scrollBottomCount})`;
       } else {
         scrollDotEl.style.backgroundColor = '#9aa0a6';
         scrollDotEl.style.boxShadow = 'none';
         scrollToggleButtonEl.style.borderColor = 'rgba(255, 255, 255, 0.16)';
-        scrollTextEl.textContent = `Auto-Scroll: OFF`;
+        scrollTextEl.textContent = `Auto-Scroll: OFF (${scrollBottomCount})`;
       }
     }
   }
