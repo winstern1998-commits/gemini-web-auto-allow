@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Gemini Web Auto-Allow Run Command
 // @namespace    https://github.com/winstern1998-commits/gemini-web-auto-allow
-// @version      2.4.2
+// @version      2.5.0
 // @description  在 Gemini Web 页面自动点击 Run Command / 运行命令 的 Allow / 允许 按钮，并自动关闭 "Try a short break" 休息提醒弹窗（点击 Got it）；支持中英文界面、随机延迟与按钮内随机坐标点击、静音 AudioContext 后台保活与防重复点击保护
 // @author       winstern1998-commits
 // @homepageURL  https://github.com/winstern1998-commits/gemini-web-auto-allow
@@ -26,6 +26,11 @@
     DEFAULT_ENABLED: true,
     STORAGE_KEY_AUTO_SCROLL: 'gemini_auto_scroll_enabled_v1',
     DEFAULT_AUTO_SCROLL_ENABLED: true,
+    STORAGE_KEY_LOCK_NEON: 'gemini_auto_lock_neon_v1',
+    DEFAULT_LOCK_NEON_ENABLED: true,
+    // 点 Allow 前检测模型是否为 Hydrogen，若是则自动切回 Neon
+    MODE_PICKER_BUTTON_SELECTOR: 'button[data-test-id="bard-mode-menu-button"]',
+    MODE_SWITCH_TIMEOUT_MS: 1500,
     // 自动点击回到底部按钮（Scroll to bottom）的冷却间隔（毫秒）
     SCROLL_BOTTOM_COOLDOWN_MS: 1200,
     SCROLL_BOTTOM_SELECTORS: 'button.back-to-bottom-fab, button[aria-label="Scroll to bottom"], button[aria-label="滚动到底部"]',
@@ -255,10 +260,12 @@
   // =========================================================================
   let enabled = loadBoolState(CONFIG.STORAGE_KEY, CONFIG.DEFAULT_ENABLED);
   let autoScrollEnabled = loadBoolState(CONFIG.STORAGE_KEY_AUTO_SCROLL, CONFIG.DEFAULT_AUTO_SCROLL_ENABLED);
+  let lockNeonEnabled = loadBoolState(CONFIG.STORAGE_KEY_LOCK_NEON, CONFIG.DEFAULT_LOCK_NEON_ENABLED);
   let autoAllowCount = 0;
   let runCommandCount = 0;
   let breakModalCount = 0;
   let scrollBottomCount = 0;
+  let neonSwitchCount = 0;
   let lastClickTime = 0;
   let lastScrollClickTime = 0;
   let lastScanTime = 0;
@@ -486,7 +493,110 @@
     return 'native-click';
   }
 
-  function executeClick(btn, delayMs, actionType) {
+  function getCurrentModePickerInfo() {
+    const modeBtn = pageDoc.querySelector(CONFIG.MODE_PICKER_BUTTON_SELECTOR);
+    if (!modeBtn || !modeBtn.isConnected) return { modeBtn: null, modelName: '' };
+    const primaryEl = modeBtn.querySelector('.picker-primary-text');
+    const primaryText = normalizeText(primaryEl ? (primaryEl.textContent || primaryEl.innerText) : '');
+    const ariaLabel = normalizeText(modeBtn.getAttribute('aria-label') || '');
+    const modelName = primaryText || ariaLabel;
+    return { modeBtn, modelName };
+  }
+
+  function findNeonMenuItem(allowBg) {
+    const containers = queryAllDeep('.cdk-overlay-pane, [role="menu"], .mat-mdc-menu-panel');
+    for (const container of containers) {
+      if (!isElementUsable(container, allowBg)) continue;
+      const items = queryAllDeep('[role="menuitem"], [role="menuitemradio"], button.mat-mdc-menu-item, button', container);
+      for (const item of items) {
+        if (!isClickableButton(item, allowBg)) continue;
+        const text = normalizeText(item.innerText || item.textContent || item.getAttribute('aria-label'));
+        if (text.includes('neon') && !text.includes('hydrogen')) {
+          return item;
+        }
+      }
+    }
+    return null;
+  }
+
+  // 在点击 Allow 之前检测模型：若当前为 Hydrogen，则打开模型选择器切回 Neon（MutationObserver 驱动，后台不卡定时器）
+  function ensureNeonBeforeAllow(allowBg) {
+    if (!lockNeonEnabled) return Promise.resolve('disabled');
+    const { modeBtn, modelName } = getCurrentModePickerInfo();
+    if (!modeBtn) return Promise.resolve('no-picker');
+    if (!modelName.includes('hydrogen')) return Promise.resolve('already-ok:' + modelName);
+
+    return new Promise((resolve) => {
+      let settled = false;
+      let menuObserver = null;
+      let timerId = null;
+
+      const finish = (status) => {
+        if (settled) return;
+        settled = true;
+        if (menuObserver) {
+          try { menuObserver.disconnect(); } catch {}
+          menuObserver = null;
+        }
+        if (timerId !== null) {
+          try { pageWin.clearTimeout(timerId); } catch {}
+          timerId = null;
+        }
+        resolve(status);
+      };
+
+      const trySelectNeon = () => {
+        const neonItem = findNeonMenuItem(allowBg);
+        if (!neonItem) return false;
+        try {
+          neonItem.click();
+          neonSwitchCount += 1;
+          updateToggleUI();
+          logInfo(`点 Allow 前检测到模型掉为 Hydrogen，已自动切回 Neon（第 ${neonSwitchCount} 次 | 真实后台: ${allowBg}）`);
+          finish('switched-to-neon');
+          return true;
+        } catch {
+          finish('click-error');
+          return true;
+        }
+      };
+
+      try {
+        menuObserver = new MutationObserver(() => {
+          if (!settled) trySelectNeon();
+        });
+        menuObserver.observe(pageDoc.body, { childList: true, subtree: true });
+      } catch {
+        // ignore
+      }
+
+      timerId = pageWin.setTimeout(() => {
+        if (settled) return;
+        if (trySelectNeon()) return;
+        // 超时未找到可用 Neon 选项时收起菜单，绝不阻塞 Allow
+        try {
+          if (modeBtn.getAttribute('aria-expanded') === 'true') {
+            modeBtn.click();
+          }
+        } catch {}
+        logInfo(`点 Allow 前检测到 Hydrogen，但未在 ${CONFIG.MODE_SWITCH_TIMEOUT_MS}ms 内找到可用 Neon 选项，跳过切换直接放行`);
+        finish('timeout');
+      }, CONFIG.MODE_SWITCH_TIMEOUT_MS);
+
+      try {
+        modeBtn.click();
+      } catch {
+        finish('open-error');
+        return;
+      }
+
+      queueMicrotask(() => {
+        if (!settled) trySelectNeon();
+      });
+    });
+  }
+
+  async function executeClick(btn, delayMs, actionType) {
     pendingButtons.delete(btn);
 
     if (!enabled) return;
@@ -504,7 +614,12 @@
     }
     lastClickTime = clickNow;
 
-    const clickMode = dispatchClick(btn, bgNow);
+    if (actionType === 'run-command' && lockNeonEnabled) {
+      await ensureNeonBeforeAllow(bgNow);
+      if (!enabled || !btn.isConnected || !isClickableButton(btn, isRealHidden())) return;
+    }
+
+    const clickMode = dispatchClick(btn, isRealHidden());
     autoAllowCount += 1;
     if (actionType === 'break-modal') {
       breakModalCount += 1;
@@ -680,6 +795,9 @@
   let scrollToggleButtonEl = null;
   let scrollDotEl = null;
   let scrollTextEl = null;
+  let neonToggleButtonEl = null;
+  let neonDotEl = null;
+  let neonTextEl = null;
 
   function buildPillButton(id) {
     const btn = pageDoc.createElement('button');
@@ -767,8 +885,17 @@
       }
     });
 
+    const neonPill = buildPillButton('gemini-auto-lock-neon-toggle');
+    neonPill.btn.addEventListener('click', () => {
+      lockNeonEnabled = !lockNeonEnabled;
+      saveBoolState(CONFIG.STORAGE_KEY_LOCK_NEON, lockNeonEnabled);
+      ensureSilentAudioKeepAlive();
+      updateToggleUI();
+    });
+
     panel.appendChild(allowPill.btn);
     panel.appendChild(scrollPill.btn);
+    panel.appendChild(neonPill.btn);
 
     toggleButtonEl = allowPill.btn;
     statusDotEl = allowPill.dot;
@@ -776,6 +903,9 @@
     scrollToggleButtonEl = scrollPill.btn;
     scrollDotEl = scrollPill.dot;
     scrollTextEl = scrollPill.text;
+    neonToggleButtonEl = neonPill.btn;
+    neonDotEl = neonPill.dot;
+    neonTextEl = neonPill.text;
 
     updateToggleUI();
     pageDoc.body.appendChild(panel);
@@ -809,6 +939,21 @@
         scrollDotEl.style.boxShadow = 'none';
         scrollToggleButtonEl.style.borderColor = 'rgba(255, 255, 255, 0.16)';
         scrollTextEl.textContent = `Auto-Scroll: OFF (${scrollBottomCount})`;
+      }
+    }
+
+    if (neonToggleButtonEl && neonDotEl && neonTextEl) {
+      neonToggleButtonEl.title = `点 Allow 前若检测到模型掉为 Hydrogen，自动切回 Neon（已切回: ${neonSwitchCount} 次）`;
+      if (lockNeonEnabled) {
+        neonDotEl.style.backgroundColor = '#a78bfa';
+        neonDotEl.style.boxShadow = '0 0 6px rgba(167, 139, 250, 0.8)';
+        neonToggleButtonEl.style.borderColor = 'rgba(167, 139, 250, 0.55)';
+        neonTextEl.textContent = `Lock Neon: ON (${neonSwitchCount})`;
+      } else {
+        neonDotEl.style.backgroundColor = '#9aa0a6';
+        neonDotEl.style.boxShadow = 'none';
+        neonToggleButtonEl.style.borderColor = 'rgba(255, 255, 255, 0.16)';
+        neonTextEl.textContent = `Lock Neon: OFF (${neonSwitchCount})`;
       }
     }
   }
