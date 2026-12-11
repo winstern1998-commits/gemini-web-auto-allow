@@ -35,7 +35,7 @@ class TestServeUserscript(unittest.TestCase):
         self.assertEqual(headers.get("Cache-Control"), "no-store")
         data = json.loads(body)
         self.assertTrue(data["ok"])
-        self.assertEqual(data["version"], "2.5.0")
+        self.assertEqual(data["version"], "2.5.1")
 
     def test_full_userscript_rewrites_urls(self):
         status, headers, body = self._get("/autoallow/userscript.user.js")
